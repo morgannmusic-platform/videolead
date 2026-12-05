@@ -28,7 +28,12 @@ export default {
                     });
                 }
 
-                const filename = `vlog_${Date.now()}_${Math.random().toString(36).substring(7)}.webm`;
+                const requestedName = (formData.get("filename") || file.name || "").toString();
+                const safeName = requestedName
+                    .replace(/[^a-zA-Z0-9_.-]/g, "_")
+                    .replace(/^\.+/, "")
+                    .slice(0, 180);
+                const filename = safeName || `vlog_${Date.now()}_${Math.random().toString(36).substring(7)}.webm`;
                 const size = file.size;
                 const now = Date.now();
                 const recordedAt = new Date().toISOString();
@@ -84,8 +89,11 @@ export default {
                 const headers = new Headers(corsHeaders);
                 object.writeHttpMetadata(headers);
                 headers.set("etag", object.httpEtag);
+                headers.set("Accept-Ranges", "bytes");
+                headers.set("Content-Type", filename.toLowerCase().endsWith(".mp4") ? "video/mp4" : "video/webm");
+                headers.set("Content-Length", String(object.size));
 
-                return new Response(object.body, { headers });
+                return new Response(request.method === "HEAD" ? null : object.body, { headers });
             }
 
             // 5. ROUTE SUPPRESSION : Supprime une vidéo de R2 et de D1

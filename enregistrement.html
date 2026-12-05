@@ -716,6 +716,8 @@
         let isFlashOn = false;
         let wakeLock = null;
         let segmentSequence = 0;
+        let recordedChunks = [];
+        let finalSegmentUploaded = false;
         const UPLOAD_DB = 'videolead-offline-queue';
         const UPLOAD_STORE = 'pending-uploads';
         const fitMode = 'contain';
@@ -961,9 +963,7 @@
             }
 
             mediaRecorder.ondataavailable = (event) => {
-                if (event.data && event.data.size > 0) {
-                    enqueueUpload(event.data, mediaRecorder.mimeType);
-                }
+                if (event.data && event.data.size > 0) recordedChunks.push(event.data);
             };
 
             mediaRecorder.onerror = (event) => {
@@ -975,13 +975,18 @@
             };
 
             mediaRecorder.onstop = () => {
-                if (isRecording && !intentionalStop) {
+                if (intentionalStop && !finalSegmentUploaded) {
+                    finalSegmentUploaded = true;
+                    const blob = new Blob(recordedChunks, { type: mimeType || 'video/webm' });
+                    if (blob.size > 0) enqueueFinalUpload(blob);
+                    recordedChunks = [];
+                } else if (isRecording) {
                     recorderRecoveryTimer = setTimeout(restartRecorder, 500);
                 }
             };
 
             try {
-                mediaRecorder.start(10000);
+                mediaRecorder.start();
             } catch (err) {
                 console.error('Redémarrage de l’enregistrement impossible :', err);
                 recorderRecoveryTimer = setTimeout(restartRecorder, 1000);
@@ -1045,6 +1050,8 @@
             });
 
             intentionalStop = false;
+            finalSegmentUploaded = false;
+            recordedChunks = [];
             isRecording = true;
             segmentSequence = 0;
             startBtn.classList.add('hidden');
@@ -1275,6 +1282,7 @@
                 const xhr = new XMLHttpRequest();
                 const formData = new FormData();
                 formData.append('file', pending.blob, pending.filename);
+                formData.append('filename', pending.filename);
                 formData.append('folder', pending.folder);
 
                 xhr.open('POST', 'https://api.videolead.mm-cp.uk/upload', true);
@@ -1315,6 +1323,29 @@
                 };
 
                 xhr.send(formData);
+            });
+        }
+
+        function enqueueFinalUpload(blob) {
+            const itemEl = createUploadItem('Enregistrement complet...');
+            segmentSequence += 1;
+            const pending = {
+                blob,
+                filename: `vlog_${currentUser ? currentUser.uid : 'anon'}_${startTime}_${String(segmentSequence).padStart(4, '0')}.webm`,
+                folder: 'Vlogs',
+                createdAt: Date.now(),
+                attempts: 0
+            };
+
+            dbOperation('readwrite', store => store.add(pending)).then((id) => {
+                itemEl.pendingId = id;
+                itemEl.dataset.pendingId = String(id);
+                const span = itemEl.querySelector('.progress-text');
+                if (span) span.textContent = navigator.onLine ? 'Envoi...' : 'En attente réseau';
+                processUploadQueue();
+            }).catch(err => {
+                console.error('Impossible de conserver le fichier final :', err);
+                markUploadFailed(itemEl, 'Stockage local impossible');
             });
         }
 

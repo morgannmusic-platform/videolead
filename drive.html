@@ -398,20 +398,50 @@
         // --- Fonctions auxiliaires ---
 
         function fetchDuration(filename) {
+            const url = `${API_BASE}/video/${filename}`;
             const tempVid = document.createElement('video');
-            tempVid.src = `${API_BASE}/video/${filename}`;
             tempVid.preload = 'metadata';
-            tempVid.onloadedmetadata = () => {
-                const secs = Math.round(tempVid.duration);
+
+            const updateDuration = () => {
+                const duration = tempVid.duration;
+                if (!Number.isFinite(duration) || duration <= 0) return;
+                const secs = Math.max(1, Math.round(duration));
                 videoDurations[filename] = secs;
                 const el = document.getElementById(`dur-${filename}`);
                 if (el) el.textContent = `${secs}s`;
             };
-            tempVid.onerror = () => {
-                videoDurations[filename] = 0;
-                const el = document.getElementById(`dur-${filename}`);
-                if (el) el.textContent = '0s';
+
+            tempVid.onloadedmetadata = () => {
+                updateDuration();
+                if (!Number.isFinite(tempVid.duration) || tempVid.duration === 0) {
+                    tempVid.currentTime = Number.MAX_SAFE_INTEGER;
+                }
             };
+            tempVid.ondurationchange = updateDuration;
+            tempVid.onseeked = updateDuration;
+
+            tempVid.onerror = () => {
+                fetch(url)
+                    .then(response => response.ok ? response.blob() : Promise.reject(new Error('Téléchargement impossible')))
+                    .then(blob => {
+                        const objectUrl = URL.createObjectURL(new Blob([blob], { type: 'video/webm' }));
+                        tempVid.onloadedmetadata = () => tempVid.currentTime = Number.MAX_SAFE_INTEGER;
+                        tempVid.ondurationchange = updateDuration;
+                        tempVid.onseeked = () => {
+                            updateDuration();
+                            URL.revokeObjectURL(objectUrl);
+                        };
+                        tempVid.src = objectUrl;
+                        tempVid.load();
+                    })
+                    .catch(() => {
+                        videoDurations[filename] = 0;
+                        const el = document.getElementById(`dur-${filename}`);
+                        if (el) el.textContent = 'Durée inconnue';
+                    });
+            };
+
+            tempVid.src = url;
         }
 
         function openVideoModal(filename) {
