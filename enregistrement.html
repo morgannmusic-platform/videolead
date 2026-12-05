@@ -706,12 +706,18 @@
         let mediaRecorder = null;
         let recordStream = null;
         let canvas = null, ctx = null;
-        let drawTimer = null, segmentInterval = null, timerInterval = null;
+        let drawTimer = null, timerInterval = null;
+        let recorderRecoveryTimer = null;
         let startTime = 0;
         let useFrontCamera = true;
         let isRecording = false;
+        let intentionalStop = false;
         let rearDeviceId = null;
         let isFlashOn = false;
+        let wakeLock = null;
+        let segmentSequence = 0;
+        const UPLOAD_DB = 'videolead-offline-queue';
+        const UPLOAD_STORE = 'pending-uploads';
         const fitMode = 'contain';
 
         function applyFit() {
@@ -926,56 +932,148 @@
             return types.find(t => MediaRecorder.isTypeSupported(t)) || '';
         }
 
-        window.startRecording = function () {
+        function stopRecorderSafely() {
+            if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+                try { mediaRecorder.stop(); } catch (e) { console.warn(e); }
+            }
+        }
+
+        function createRecorder() {
+            if (!recordStream || !isRecording) return;
+
+            clearTimeout(recorderRecoveryTimer);
+            const mimeType = pickMimeType();
+
+            try {
+                mediaRecorder = new MediaRecorder(
+                    recordStream,
+                    mimeType ? { mimeType, videoBitsPerSecond: Math.round(OUT_W * OUT_H * 3) } : {}
+                );
+            } catch (err) {
+                console.error('Impossible de créer MediaRecorder :', err);
+                showRecordingError('Impossible de démarrer l’enregistrement');
+                return;
+            }
+
+            mediaRecorder.ondataavailable = (event) => {
+                if (event.data && event.data.size > 0) {
+                    enqueueUpload(event.data, mediaRecorder.mimeType);
+                }
+            };
+
+            mediaRecorder.onerror = (event) => {
+                console.error('MediaRecorder en erreur :', event.error || event);
+                if (isRecording) {
+                    stopRecorderSafely();
+                    recorderRecoveryTimer = setTimeout(restartRecorder, 800);
+                }
+            };
+
+            mediaRecorder.onstop = () => {
+                if (isRecording && !intentionalStop) {
+                    recorderRecoveryTimer = setTimeout(restartRecorder, 500);
+                }
+            };
+
+            try {
+                mediaRecorder.start(10000);
+            } catch (err) {
+                console.error('Redémarrage de l’enregistrement impossible :', err);
+                recorderRecoveryTimer = setTimeout(restartRecorder, 1000);
+            }
+        }
+
+        function restartRecorder() {
+            if (!isRecording || intentionalStop) return;
+            if (!stream || stream.getTracks().every(track => track.readyState === 'ended')) {
+                initCamera().then(() => {
+                    if (isRecording) rebuildRecordStream();
+                });
+                return;
+            }
+            rebuildRecordStream();
+        }
+
+        function rebuildRecordStream() {
+            if (!isRecording) return;
+            if (recordStream) recordStream.getVideoTracks().forEach(track => track.stop());
+
+            recordStream = canvas.captureStream(30);
+            stream.getAudioTracks().forEach(track => {
+                if (track.readyState === 'live') recordStream.addTrack(track);
+            });
+            createRecorder();
+        }
+
+        function showRecordingError(message) {
+            recBadge.classList.remove('hidden');
+            timerText.textContent = message;
+        }
+
+        async function keepScreenAwake() {
+            try {
+                if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
+            } catch (e) { console.warn('Wake Lock indisponible', e); }
+        }
+
+        window.startRecording = async function () {
             if (!stream || isRecording) return;
 
             canvas = document.createElement('canvas');
             canvas.width = OUT_W;
             canvas.height = OUT_H;
-            ctx = canvas.getContext('2d');
+            ctx = canvas.getContext('2d', { alpha: false });
             drawFrame();
             drawTimer = setInterval(drawFrame, 1000 / 30);
 
             recordStream = canvas.captureStream(30);
-            stream.getAudioTracks().forEach(t => recordStream.addTrack(t));
+            stream.getAudioTracks().forEach(track => recordStream.addTrack(track));
 
-            const mimeType = pickMimeType();
-            mediaRecorder = new MediaRecorder(
-                recordStream,
-                mimeType ? { mimeType, videoBitsPerSecond: Math.round(OUT_W * OUT_H * 3) } : {}
-            );
+            stream.getTracks().forEach(track => {
+                track.onended = () => {
+                    if (!isRecording) return;
+                    showRecordingError('Caméra coupée — reconnexion');
+                    initCamera().then(() => {
+                        if (isRecording) rebuildRecordStream();
+                    });
+                };
+            });
 
-            mediaRecorder.ondataavailable = (event) => {
-                if (event.data && event.data.size > 0) uploadBlob(event.data, mediaRecorder.mimeType);
-            };
-
-            mediaRecorder.start();
+            intentionalStop = false;
             isRecording = true;
+            segmentSequence = 0;
             startBtn.classList.add('hidden');
             stopBtn.classList.remove('hidden');
             recBadge.classList.remove('hidden');
 
+            await keepScreenAwake();
+            createRecorder();
+
             startTime = Date.now();
             timerInterval = setInterval(() => {
-                const e = Math.floor((Date.now() - startTime) / 1000);
-                timerText.textContent = `REC ${String(Math.floor(e / 60)).padStart(2, '0')}:${String(e % 60).padStart(2, '0')}`;
+                if (!isRecording) return;
+                const elapsed = Math.floor((Date.now() - startTime) / 1000);
+                timerText.textContent = `REC ${String(Math.floor(elapsed / 60)).padStart(2, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
             }, 1000);
-
-            segmentInterval = setInterval(() => {
-                if (mediaRecorder && mediaRecorder.state === 'recording') {
-                    mediaRecorder.stop();
-                    mediaRecorder.start();
-                }
-            }, 60000);
         };
 
         window.stopRecording = function () {
-            clearInterval(segmentInterval);
+            if (!isRecording) return;
+            intentionalStop = true;
             clearInterval(timerInterval);
             clearInterval(drawTimer);
+            clearTimeout(recorderRecoveryTimer);
 
-            if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+            if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+                try { mediaRecorder.requestData(); } catch (e) { console.warn(e); }
+                stopRecorderSafely();
+            }
+
             isRecording = false;
+            if (wakeLock) {
+                wakeLock.release().catch(() => { });
+                wakeLock = null;
+            }
 
             startBtn.classList.remove('hidden');
             stopBtn.classList.add('hidden');
@@ -1059,6 +1157,144 @@
                 }, 5000);
             }
         }
+
+        async function openUploadDb() {
+            return new Promise((resolve, reject) => {
+                const request = indexedDB.open(UPLOAD_DB, 1);
+                request.onupgradeneeded = () => {
+                    const db = request.result;
+                    if (!db.objectStoreNames.contains(UPLOAD_STORE)) db.createObjectStore(UPLOAD_STORE, { keyPath: 'id', autoIncrement: true });
+                };
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+        }
+
+        async function dbOperation(mode, operation) {
+            const db = await openUploadDb();
+            return new Promise((resolve, reject) => {
+                const transaction = db.transaction(UPLOAD_STORE, mode);
+                const store = transaction.objectStore(UPLOAD_STORE);
+                const request = operation(store);
+                transaction.oncomplete = () => resolve(request.result);
+                transaction.onerror = () => reject(transaction.error || request.error);
+            });
+        }
+
+        function enqueueUpload(data, mimeType) {
+            const type = (mimeType || 'video/webm').split(';')[0];
+            const ext = type.includes('mp4') ? 'mp4' : 'webm';
+            segmentSequence += 1;
+
+            const itemEl = createUploadItem('Préparation...');
+            const blob = new Blob([data], { type });
+            const pending = {
+                blob,
+                filename: `vlog_${currentUser ? currentUser.uid : 'anon'}_${startTime}_${String(segmentSequence).padStart(4, '0')}.${ext}`,
+                folder: 'Vlogs',
+                createdAt: Date.now(),
+                attempts: 0
+            };
+
+            dbOperation('readwrite', store => store.add(pending)).then((id) => {
+                pending.id = id;
+                itemEl.pendingId = id;
+                itemEl.dataset.pendingId = String(id);
+                itemEl.dataset.filename = pending.filename;
+                processUploadQueue();
+            }).catch(err => {
+                console.error('Impossible de mettre le segment en attente :', err);
+                markUploadFailed(itemEl, 'Stockage local impossible');
+            });
+        }
+
+        function createUploadItem(initialText) {
+            const itemEl = document.createElement('div');
+            itemEl.className = 'flex items-center space-x-2 bg-slate-900/80 backdrop-blur-md border border-white/10 px-3 py-1.5 rounded-full shadow-lg pointer-events-auto transition-all duration-300';
+            itemEl.innerHTML = `
+                <div class="relative w-5 h-5 flex items-center justify-center shrink-0">
+                    <svg class="w-full h-full transform -rotate-90"><circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="2.5" class="text-slate-700" fill="none"></circle><circle class="progress-circle text-indigo-400" cx="10" cy="10" r="8" stroke="currentColor" stroke-width="2.5" fill="none" stroke-dasharray="50.26" stroke-dashoffset="50.26"></circle></svg>
+                </div>
+                <span class="progress-text text-[11px] font-semibold text-slate-200">${initialText}</span>`;
+            uploadsQueue.appendChild(itemEl);
+            return itemEl;
+        }
+
+        function markUploadFailed(itemEl, text) {
+            itemEl.className = 'flex items-center space-x-2 bg-red-950/80 backdrop-blur-md border border-red-500/30 px-3 py-1.5 rounded-full shadow-lg pointer-events-auto';
+            const span = itemEl.querySelector('.progress-text');
+            if (span) span.textContent = text;
+        }
+
+        let uploadQueueRunning = false;
+        async function processUploadQueue() {
+            if (uploadQueueRunning || !navigator.onLine) return;
+            uploadQueueRunning = true;
+
+            try {
+                while (navigator.onLine) {
+                    const pending = await dbOperation('readonly', store => store.getAll()).then(items => items[0]);
+                    if (!pending) break;
+
+                    const uploaded = await uploadPendingBlob(pending);
+                    if (uploaded) {
+                        await dbOperation('readwrite', store => store.delete(pending.id));
+                    } else {
+                        await dbOperation('readwrite', store => {
+                            pending.attempts = (pending.attempts || 0) + 1;
+                            return store.put(pending);
+                        });
+                        break;
+                    }
+                }
+            } catch (err) {
+                console.error('File d’upload :', err);
+            } finally {
+                uploadQueueRunning = false;
+            }
+        }
+
+        async function uploadPendingBlob(pending) {
+            return new Promise((resolve) => {
+                const xhr = new XMLHttpRequest();
+                const formData = new FormData();
+                formData.append('file', pending.blob, pending.filename);
+                formData.append('folder', pending.folder);
+
+                xhr.open('POST', 'https://api.videolead.mm-cp.uk/upload', true);
+                xhr.timeout = 120000;
+                xhr.onload = () => resolve(xhr.status >= 200 && xhr.status < 300);
+                xhr.onerror = () => resolve(false);
+                xhr.ontimeout = () => resolve(false);
+                xhr.send(formData);
+            });
+        }
+
+        window.addEventListener('online', processUploadQueue);
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                if (isRecording) drawFrame();
+                return;
+            }
+
+            processUploadQueue();
+            if (isRecording && mediaRecorder && mediaRecorder.state !== 'recording') {
+                clearTimeout(recorderRecoveryTimer);
+                recorderRecoveryTimer = setTimeout(restartRecorder, 300);
+            }
+            if (isRecording && 'wakeLock' in navigator) keepScreenAwake();
+        });
+
+        setInterval(() => {
+            if (navigator.onLine) processUploadQueue();
+        }, 15000);
+
+        window.addEventListener('pagehide', () => {
+            if (isRecording && mediaRecorder && mediaRecorder.state !== 'inactive') {
+                try { mediaRecorder.requestData(); } catch (e) { console.warn(e); }
+                stopRecorderSafely();
+            }
+        });
     </script>
 </body>
 
