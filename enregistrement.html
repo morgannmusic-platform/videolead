@@ -699,8 +699,8 @@
             }
         });
 
-        const SIZES = [[1440, 2560], [1080, 1920], [720, 1280]];
-        let OUT_W = 1080, OUT_H = 1920;
+        const SIZES = [[1280, 720], [720, 1280], [1080, 1920], [1440, 2560]];
+        let OUT_W = 720, OUT_H = 1280;
 
         let stream = null;
         let mediaRecorder = null;
@@ -748,7 +748,7 @@
                             : { facingMode: useFrontCamera ? 'user' : 'environment' }),
                         width: { ideal: w },
                         height: { ideal: h },
-                        frameRate: { ideal: 30, max: 30 }
+                        frameRate: { ideal: 24, max: 24 }
                     },
                     audio: true
                 });
@@ -777,8 +777,9 @@
                 }
                 stream = best.st;
 
-                OUT_H = Math.min(2560, Math.max(1280, Math.round(best.long / 2) * 2));
-                OUT_W = Math.round(OUT_H * 9 / 16 / 2) * 2;
+                // Format d'envoi optimisé : 720p vertical, léger et compatible mobile.
+                OUT_W = 720;
+                OUT_H = 1280;
 
                 const track = stream.getVideoTracks()[0];
                 try {
@@ -928,7 +929,7 @@
         }
 
         function pickMimeType() {
-            const types = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'];
+            const types = ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm', 'video/mp4'];
             return types.find(t => MediaRecorder.isTypeSupported(t)) || '';
         }
 
@@ -947,7 +948,11 @@
             try {
                 mediaRecorder = new MediaRecorder(
                     recordStream,
-                    mimeType ? { mimeType, videoBitsPerSecond: Math.round(OUT_W * OUT_H * 3) } : {}
+                    mimeType ? {
+                        mimeType,
+                        videoBitsPerSecond: 1500000,
+                        audioBitsPerSecond: 64000
+                    } : {}
                 );
             } catch (err) {
                 console.error('Impossible de créer MediaRecorder :', err);
@@ -998,7 +1003,7 @@
             if (!isRecording) return;
             if (recordStream) recordStream.getVideoTracks().forEach(track => track.stop());
 
-            recordStream = canvas.captureStream(30);
+            recordStream = canvas.captureStream(24);
             stream.getAudioTracks().forEach(track => {
                 if (track.readyState === 'live') recordStream.addTrack(track);
             });
@@ -1024,9 +1029,9 @@
             canvas.height = OUT_H;
             ctx = canvas.getContext('2d', { alpha: false });
             drawFrame();
-            drawTimer = setInterval(drawFrame, 1000 / 30);
+            drawTimer = setInterval(drawFrame, 1000 / 24);
 
-            recordStream = canvas.captureStream(30);
+            recordStream = canvas.captureStream(24);
             stream.getAudioTracks().forEach(track => recordStream.addTrack(track));
 
             stream.getTracks().forEach(track => {
@@ -1201,6 +1206,10 @@
                 itemEl.pendingId = id;
                 itemEl.dataset.pendingId = String(id);
                 itemEl.dataset.filename = pending.filename;
+
+                const span = itemEl.querySelector('.progress-text');
+                if (span) span.textContent = navigator.onLine ? 'Envoi...' : 'En attente réseau';
+
                 processUploadQueue();
             }).catch(err => {
                 console.error('Impossible de mettre le segment en attente :', err);
@@ -1233,8 +1242,12 @@
 
             try {
                 while (navigator.onLine) {
-                    const pending = await dbOperation('readonly', store => store.getAll()).then(items => items[0]);
-                    if (!pending) break;
+                    const pendingItems = await dbOperation('readonly', store => store.getAll());
+                    if (!pendingItems.length) break;
+
+                    const pending = pendingItems[0];
+                    const keys = await dbOperation('readonly', store => store.getAllKeys());
+                    pending.id = keys[0];
 
                     const uploaded = await uploadPendingBlob(pending);
                     if (uploaded) {
@@ -1256,6 +1269,9 @@
 
         async function uploadPendingBlob(pending) {
             return new Promise((resolve) => {
+                const itemEl = uploadsQueue.querySelector(`[data-pending-id="${pending.id}"]`);
+                const text = itemEl?.querySelector('.progress-text');
+                const circle = itemEl?.querySelector('.progress-circle');
                 const xhr = new XMLHttpRequest();
                 const formData = new FormData();
                 formData.append('file', pending.blob, pending.filename);
@@ -1263,9 +1279,41 @@
 
                 xhr.open('POST', 'https://api.videolead.mm-cp.uk/upload', true);
                 xhr.timeout = 120000;
-                xhr.onload = () => resolve(xhr.status >= 200 && xhr.status < 300);
-                xhr.onerror = () => resolve(false);
-                xhr.ontimeout = () => resolve(false);
+
+                xhr.upload.onprogress = (event) => {
+                    if (!event.lengthComputable) return;
+                    const percent = Math.round((event.loaded / event.total) * 100);
+                    if (text) text.textContent = `${percent}%`;
+                    if (circle) circle.style.strokeDashoffset = String(50.26 - (50.26 * percent) / 100);
+                };
+
+                xhr.onload = () => {
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        if (text) text.textContent = 'Envoyé';
+                        if (itemEl) {
+                            itemEl.className = 'flex items-center space-x-2 bg-emerald-950/80 backdrop-blur-md border border-emerald-500/30 px-3 py-1.5 rounded-full shadow-lg pointer-events-auto';
+                            setTimeout(() => itemEl.remove(), 3000);
+                        }
+                        resolve(true);
+                    } else {
+                        if (text) text.textContent = `Erreur serveur ${xhr.status}`;
+                        resolve(false);
+                    }
+                };
+
+                xhr.onerror = () => {
+                    if (text) text.textContent = 'Erreur réseau';
+                    resolve(false);
+                };
+                xhr.ontimeout = () => {
+                    if (text) text.textContent = 'Délai dépassé';
+                    resolve(false);
+                };
+                xhr.onabort = () => {
+                    if (text) text.textContent = 'Envoi annulé';
+                    resolve(false);
+                };
+
                 xhr.send(formData);
             });
         }
